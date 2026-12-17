@@ -20,9 +20,11 @@ Developed and tested against a **CEM120** over Ethernet.
 - **Full spec coverage** — all 47 commands from the v3.10 spec are implemented
 - **TCP socket communication** — connects over Ethernet or WiFi (no serial driver needed)
 - **Context manager** — use `with TelescopeController(host, port) as scope:` for automatic connection management
-- **Response validation** — guards against garbled/truncated responses from the mount (common when multiple clients are connected)
+- **Response validation** — only accepts an answer that fits the question, and asks again if it is missing or cut off
+- **Safe to run more than once** — scripts that use this library take turns on the mount's serial line, so they do not read each other's answers
+- **Listens before asking** — a polling script can pick up the answers iOptron Commander or NINA is already asking for, and send nothing itself
 - **Mount-specific configuration** — reads mount capabilities from YAML config (tracking speeds, pier sides, encoder support, etc.)
-- **254 unit tests** at 88% code coverage — every command format verified against the spec
+- **273 unit tests** — every command format verified against the spec, plus wire-level tests against a fake mount
 
 ## Quick Start
 
@@ -77,6 +79,15 @@ from ioptron import TelescopeController
 with TelescopeController('192.168.10.17', 8080) as scope:
     scope.assign_init_values()
     # ... use scope
+```
+
+`assign_init_values()` asks the mount for its model and firmware. Scripts that run often can skip those three questions with `scope.assign_defaults('0120')` (the model number, `0120` is the CEM120).
+
+If something starts your script and stops waiting for it without stopping it (Home Assistant does this), give it a time limit so that it never lingers on the mount's connection:
+
+```python
+with TelescopeController('192.168.10.17', 8080, budget=10) as scope:  # TimeoutError after 10 seconds
+    ...
 ```
 
 ### Reading Status
@@ -142,7 +153,8 @@ ioptron-python/
 │   ├── const.py                 # Constants (log level)
 │   └── mount_values.yaml        # Mount-specific configuration
 ├── tests/
-│   └── test_ioptron_commands.py # 254 unit tests (run with: python -m pytest tests/)
+│   ├── test_ioptron_commands.py # 254 unit tests (run with: python -m pytest tests/)
+│   └── test_communication.py    # 19 wire-level tests against a fake mount
 ├── examples/
 │   ├── statuses.py              # Read all mount status
 │   ├── parking.py               # Park and unpark
@@ -169,15 +181,33 @@ Or without pytest:
 
 ```bash
 python tests/test_ioptron_commands.py
+python tests/test_communication.py
 ```
 
 ## Specification
 
 This library implements the [iOptron® Mount RS-232 Command Language v3.10](https://www.ioptron.com/v/ASCOM/RS-232_Command_Language2014V310.pdf) (January 4, 2021). All 47 commands are implemented with format-verified unit tests. See [docs/commands.md](docs/commands.md) for the full implementation matrix.
 
-## Multi-Client Warning
+## Using the Mount From Several Programs
 
-The iOptron mount has a single command/response buffer. If multiple clients (e.g. this library + NINA + PHD2 + Home Assistant) send commands simultaneously, responses can get interleaved and garbled. The library includes response validation to handle this gracefully, but for reliable operation, only one client should actively poll the mount at a time.
+The mount has one serial line behind its network port, and the port sends **every answer to every connected client**. If two programs ask at the same time, each also receives the answer meant for the other.
+
+What this library does about it:
+
+- **Scripts that use this library take turns.** One command and its answer go over the line at a time, guarded by a lock file (`.ioptron-<host>-<port>.lock`, next to `ioptron.py`). This works between processes on one computer and its containers, if they run the same copy of the library. It does not work on Windows or between computers. A stop command never waits more than 0.2 seconds for its turn.
+- **Answers that do not fit the question are skipped**, so other programs on the line (iOptron Commander, NINA, PHD2) do not corrupt what you read.
+- **Questions are repeated, commands are not.** Most commands are answered with a bare `1` without a `#`. Repeating them would set the clock to an old time, or turn a 2 second nudge into a much longer one.
+
+Your questions still disturb the *other* program, because it receives the answers too. iOptron Commander takes them for its own, logs `Mount status is illegal!`, and after a few of those shows the mount as disconnected. So a script that polls should listen first:
+
+```python
+with TelescopeController('192.168.10.17', 8080, budget=10) as scope:
+    scope.assign_defaults()
+    scope.overhear([':GLS#', ':GEP#', ':GAC#', ':GUT#'])  # what Commander asks about once a second
+    scope.refresh_status()                                # only asks for what was not overheard
+```
+
+While Commander is polling, this sends nothing at all. If the line stays silent for 2.5 seconds, nobody else is polling and the script asks as usual. Commands (park, slew, set the time) always have to be sent.
 
 ## Citations and Sources
 

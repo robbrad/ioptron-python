@@ -127,3 +127,6 @@ dmypy.json
 # Pyre type checker
 .pyre/
 .vscode/launch.json
+
+# Lock file shared by scripts that talk to the same mount
+.ioptron-*.lock

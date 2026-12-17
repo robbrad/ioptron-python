@@ -1,5 +1,7 @@
+import contextlib
+import re
 import socket
-import select
+import tempfile
 from dataclasses import dataclass, field
 try:
     from ioptron import utils
@@ -7,6 +9,10 @@ except ImportError:
     import utils
 import time
 import logging
+try:
+    import fcntl
+except ImportError:  # Windows has no flock
+    fcntl = None
 try:
     from ioptron.const import LOGLEVEL
 except ImportError:
@@ -161,23 +167,116 @@ class Hemisphere:
     code: int = None
     location: str = None
 
+# A mount has ONE serial line behind its network port, and the port sends every answer to EVERY
+# connected client. Programs that ask at the same time therefore read each other's answers:
+# statuses come back empty or cut off, and a time can be mistaken for an altitude/azimuth. So:
+#   1. users of this library take turns: one command and its answer at a time (see _serial_line);
+#   2. an answer is only accepted if it fits the question, anything else is skipped (see ANSWERS);
+#   3. scripts that poll can listen first, and stay silent while another program polls (see overhear).
+
+# What a complete answer looks like (iOptron RS-232 command language v3).
+ANSWERS = {
+    ':GLS#': r'[+-]\d{16}[0-2][0-7][0-4]\d[1-3][01]#',
+    ':GEP#': r'[+-]\d{17}[0-2][01]#',
+    ':GAC#': r'[+-]\d{17}#',
+    ':GUT#': r'[+-]\d{3}[01]\d{13}#',
+    ':GPC#': r'(?<![\d+-])\d{17}#',
+    ':FW1#': r'(?<![\dx+-])[\dx]{12}#',
+    ':FW2#': r'(?<![\dx+-])[\dx]{12}#',
+    ':GAL#': r'[+-]\d{2}#',
+    ':GTR#': r'(?<![\d+-])\d{5}#',
+    ':AG#': r'(?<![\d+-])\d{4}#',
+    ':GMT#': r'(?<![\d+-])\d{3}#',
+    ':QAP#': r'(?<![\d+-])\d#',
+    ':GSR#': r'(?<![\d+-])\d#',
+    ':GPE#': r'(?<![\d+-])\d#',
+    ':GPR#': r'(?<![\d+-])\d#',
+    ':GGF#': r'(?<![\d+-])\d#',
+    ':MountInfo#': r'(?<![\d+-])\d{4}',
+}
+# Nudges are not acknowledged at all. Everything else answers with a bare "1" or "0", without a "#".
+NOT_ANSWERED = re.compile(r':(m[nesw]|Z[SQEC]\d+)#')
+STOP = re.compile(r':(Q|q[RD]?)#')
+
+
+def _fits(question, text):
+    """The time (:GUT#) and the altitude/azimuth (:GAC#) have the same shape. Only the time is close to now."""
+    if question not in (':GAC#', ':GUT#'):
+        return True
+    looks_like_the_clock = abs(int(text[5:18]) / 1000 + 946728000 - time.time()) < 2 * 86400
+    return looks_like_the_clock == (question == ':GUT#')
+
+
 class TelescopeController:
-    def __init__(self, host, port):
+    def __init__(self, host, port, budget=None):
+        """budget: raise TimeoutError this many seconds from now, whatever is going on. Use it for
+        scripts started by something that stops waiting without stopping the script, such as
+        Home Assistant. None means no limit."""
         self.host = host
         self.port = port
-        self.socket = None        
+        self.socket = None
+        self.deadline = None if budget is None else time.monotonic() + budget
+        self.odd_clock = None
+        self.overheard = {}
+        self.line_in_use = None
         logging.basicConfig(filename='iotty.log', format='%(asctime)s - %(message)s',\
             level=LOGLEVEL)
 
+    def _time_left(self, wanted):
+        if self.deadline is None:
+            return wanted
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("ran out of time talking to the mount")
+        return min(wanted, left)
+
     def __enter__(self):
-        self.socket = socket.create_connection((self.host, self.port))
+        self.socket = socket.create_connection((self.host, self.port), timeout=self._time_left(5))
         logging.debug("Mount connected.")
+        time.sleep(0.1)  # let the network port settle before the first command
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
         if self.socket:
             self.socket.close()
             logging.debug("Mount disconnected.")
+
+    def _open_lock(self):
+        """Open the lock file shared by everything that talks to this mount, or return None if
+        that is not possible here. It sits next to this file, so that a computer and its
+        containers share it; a read-only installation uses the temp folder instead."""
+        if fcntl is None:
+            return None
+        name = '.ioptron-{}-{}.lock'.format(self.host, self.port)
+        for folder in (os.path.dirname(os.path.abspath(__file__)), tempfile.gettempdir()):
+            try:
+                return os.open(os.path.join(folder, name), os.O_RDONLY | os.O_CREAT, 0o644)
+            except OSError:
+                continue
+        logging.warning("No usable lock file, other scripts may talk over this one")
+        return None
+
+    @contextlib.contextmanager
+    def _serial_line(self, urgent=False):
+        """Keep the mount's serial line to ourselves for one command and its answer.
+        An urgent command (stop!) goes out after 0.2 s, even if it is not our turn."""
+        lock = self._open_lock()
+        give_up = time.monotonic() + (0.2 if urgent else self._time_left(30))
+        try:
+            while lock is not None:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > give_up:
+                        if urgent:
+                            break
+                        raise TimeoutError("another script kept the mount busy") from None
+                    time.sleep(0.02)
+            yield
+        finally:
+            if lock is not None:
+                os.close(lock)  # also releases it
 
     @staticmethod
     def _validate_response(response, command, expected_len=None, starts_with=None):
@@ -199,82 +298,134 @@ class TelescopeController:
         return True
 
 
-    def send(self, command, read_until_char='#', timeout=10, retries=5, max_chars=None):
-        buffer_size = 1024
-        logging.debug("Sending -> %s", str(command))
+    def _listen(self, seconds):
+        """Return whatever arrives within the given time, or b'' if nothing does."""
+        self.socket.settimeout(max(seconds, 0.001))
+        try:
+            data = self.socket.recv(1024)
+        except (socket.timeout, BlockingIOError):
+            return b''
+        if not data:
+            raise ConnectionError("the mount closed the connection")
+        return data
 
+    def overhear(self, questions, quiet=2.5, longest=6):
+        """Listen before asking: if another program is polling the mount, pick up the answers to these
+        questions from what it is told. send() then uses those instead of asking.
+
+        Every answer goes to every client, so the answers to OUR questions also land in the other
+        program. iOptron Commander takes them for its own, logs "Mount status is illegal!" and after a
+        few of those drops the connection. It asks :GUT#, :GEP#, :GAC# and :GLS# about once a second,
+        so while it is open there is no need to send anything.
+
+        Returns True if every answer was overheard. Returns False if the line was silent for `quiet`
+        seconds (nobody is polling, so asking disturbs nobody) or something was still missing after
+        `longest` seconds. line_in_use says whether anything was heard at all."""
+        missing, seen = set(questions), ''
+        self.line_in_use = False
+        start = heard = time.monotonic()
+        while missing:
+            wait = min(heard + quiet, start + longest) - time.monotonic()
+            if wait <= 0:
+                return False
+            data = self._listen(self._time_left(wait))
+            if not data:
+                continue
+            self.line_in_use = True
+            heard = time.monotonic()
+            seen += data.decode('ascii', 'replace')
+            for question in tuple(missing):
+                for found in re.finditer(ANSWERS[question], seen):
+                    text = found.group(0).rstrip('#')
+                    if _fits(question, text):
+                        self.overheard[question] = text
+                        missing.discard(question)
+        return True
+
+    # pylint: disable=unused-argument,too-many-arguments
+    def send(self, command, read_until_char='#', timeout=2, retries=3, max_chars=None):
+        """Send a command and return its answer without the trailing '#', or '' if none came.
+
+        Questions (see ANSWERS) are repeated if no fitting answer arrives. Commands are sent ONCE:
+        their answer is a bare "1" without a '#', and repeating them would set the clock to an old
+        time or stretch a nudge. timeout is in seconds per attempt. read_until_char and max_chars
+        are ignored; they are only kept for existing callers."""
         if self.socket is None:
             logging.debug("Socket is not connected.")
             return None
-
-        for attempt in range(retries):
-            response = b''  # Reset response each attempt
+        if command in self.overheard:
+            return self.overheard.pop(command)
+        wanted = ANSWERS.get(command)
+        self.odd_clock = None
+        for attempt in range(retries if wanted else 1):
+            logging.debug("Sending -> %s (attempt %d)", command, attempt + 1)
             try:
-                logging.debug("Attempt -> %s", str(attempt))
-                # Clear any stale data from the receive buffer.
-                # Loop until no data arrives for 0.1s.
-                self.socket.settimeout(0)
-                while True:
-                    ready = select.select([self.socket], [], [], 0.1)
-                    if ready[0]:
-                        stale = self.socket.recv(buffer_size)
-                        if stale:
-                            logging.debug("Drained stale bytes: %s", stale)
-                    else:
-                        break
-
-                self.socket.settimeout(timeout)
-
-                # Send command
-                self.socket.sendall(command.encode())
-
-                # Read response
-                if read_until_char or max_chars is not None:
-                    i = 0
-                    while True:
-                        part = self.socket.recv(1)
-                        if not part:
-                            break  # Connection closed
-                        response += part
-                        i += 1
-                        if part.decode() == read_until_char or max_chars == i:
-                            break
-                else:
-                    response = self.socket.recv(buffer_size)
-
-                time.sleep(0.2)  # Throttle to avoid flooding the mount
-
-                if len(response) > 0:
-                    decoded = response.decode()
-                    # Remove only the trailing terminator, not all occurrences
-                    if decoded.endswith(read_until_char):
-                        decoded = decoded[:-1]
-                    logging.debug("Response <- %s", decoded)
-                    return decoded
-
-            except socket.timeout:
-                logging.warning("Timeout on attempt %d for command %s",
-                                attempt + 1, command)
-            except socket.error as e:
-                if e.errno != 11:  # EAGAIN (non-blocking) is expected
-                    logging.error("Socket error on command %s: %s", command, e)
+                answer = self._exchange(command, wanted, timeout)
+            except TimeoutError:  # out of time altogether, see budget
+                raise
+            except OSError as e:
+                logging.error("Connection problem on command %s: %s", command, e)
                 break
+            if answer is not None:
+                logging.debug("Response <- %s", answer)
+                return answer
+            logging.warning("%s: no valid answer (attempt %d)", command, attempt + 1)
+        # Asked for the time and never got one close to now: the mount clock really is wrong, so say so.
+        return self.odd_clock or ''
 
-        # All retries exhausted — return whatever we got
-        decoded = response.decode()
-        logging.warning("All retries exhausted for %s, returning: %s",
-                        command, decoded)
-        return decoded
+    def _exchange(self, command, wanted, timeout):
+        """Send a command once and return its answer, or None if no fitting one came in time."""
+        with self._serial_line(urgent=bool(STOP.fullmatch(command))):
+            while self._listen(0):  # throw away what other clients were told meanwhile
+                pass
+            self.socket.settimeout(self._time_left(5))
+            self.socket.sendall(command.encode())
+            if NOT_ANSWERED.fullmatch(command):
+                return ''
+            answer = self._wait_for_answer(command, wanted, timeout)
+            time.sleep(0.05)  # do not flood the mount
+            return answer
+
+    def _wait_for_answer(self, command, wanted, timeout):
+        """Listen until an answer arrives that fits the command, or None if time runs out."""
+        seen = ''
+        give_up = time.monotonic() + timeout
+        while time.monotonic() < give_up:
+            seen += self._listen(self._time_left(give_up - time.monotonic())).decode('ascii', 'replace')
+            if wanted is None:
+                # A bare 1 or 0. Take other clients' complete answers out first.
+                rest = re.sub(r'[+-][\dx]+#|[\dx]{12}#|\d{17}#', '', seen)
+                found = re.fullmatch(r'([01])(?:[+-][\dx]*)?', rest)
+                if found:
+                    return found.group(1)
+                continue
+            for found in re.finditer(wanted, seen):
+                text = found.group(0).rstrip('#')
+                if not _fits(command, text):
+                    logging.warning("%s: skipped an answer meant for someone else: %s", command, text)
+                    if command == ':GUT#':
+                        self.odd_clock = text
+                    continue
+                return text
+        if seen:
+            logging.warning("%s: nothing usable in %r", command, seen[-80:])
+        return None
 
     def assign_init_values(self):
-        # Assign default values
-        self.location = Location()
+        """Ask the mount which model and firmware it has, then set every value to its default."""
         main_fw_info = self.get_main_firmwares()
         motor_fw_info = self.get_motor_firmwares()
-        self.mount_version = self.get_mount_version()
-        self.firmware = Firmwares(mainboard=main_fw_info[0], hand_controller=main_fw_info[1], \
-            right_ascention=motor_fw_info[0], declination=motor_fw_info[1])
-        self.hand_controller_attached = False if 'xx' in self.firmware.hand_controller else True
+        self.assign_defaults(self.get_mount_version(), Firmwares(mainboard=main_fw_info[0], \
+            hand_controller=main_fw_info[1], right_ascention=motor_fw_info[0], declination=motor_fw_info[1]))
+
+    def assign_defaults(self, mount_version='0120', firmware=None):
+        """Set every value to its default without asking the mount anything. 0120 is the CEM120."""
+        self.mount_version = mount_version
+        self.mount_config_data = \
+            utils.parse_mount_config_file(f'{os.path.dirname(os.path.abspath(__file__))}/mount_values.yaml', self.mount_version)
+        self.location = Location()
+        self.firmware = firmware or Firmwares()
+        self.hand_controller_attached = bool(self.firmware.hand_controller) and 'xx' not in self.firmware.hand_controller
         self.system_status = SystemStatus()
         self.tracking = Tracking()
         self.time_source = TimeSource()
@@ -284,9 +435,6 @@ class TelescopeController:
         self.is_slewing = False
         self.is_home = None
         self.pec = Pec()
-        self.mount_config_data = \
-            utils.parse_mount_config_file(f'{os.path.dirname(os.path.abspath(__file__))}/mount_values.yaml', self.mount_version)
-
         # Time information
         self.time = TimeInfo()
 
